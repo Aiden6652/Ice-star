@@ -255,8 +255,8 @@ namespace IceInEx
             return true;
         }
 
-        // [R330] 重建 SerializedFile 元数据：把 class 48 的 TypeTree 换成官方 2022.3.44f1 树，
-        // 版本串同步升级；其余 type 的 TypeTree 与全部对象表项按原字节搬运。
+        // [R330/R330c] 重建 SerializedFile 元数据：把 class 48 的 TypeTree 换成官方 2022.3.44f1 树；
+        // [R330c] 版本串必须原样保留（与 UnityFS header 一致），其余 type 的 TypeTree 与全部对象表项按原字节搬运。
         private sealed class MetaInfo330
         {
             public byte[] Meta;       // 文件 +48 起的 metadata 内容（不含尾部 8 字节对齐补零）
@@ -281,8 +281,10 @@ namespace IceInEx
             if (tc < 0 || tc > 512 || !enableTT) return null;
 
             var o = new List<byte>(doff - 48 + 8192);
-            byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
-            o.AddRange(vb); o.Add(0);
+            // [R330c] 原样保留源 SerializedFile 版本串（2020.3.22f1），与 UnityFS header 一致；
+            // 其余 9 个 class 的 TypeTree 仍含 2020.3 公共字符串偏移，升版本串会让 2022.3
+            // 走另一套版本解析分支并拒载整个 AssetBundle。
+            for (int i = srcStart + 48; i <= verEnd; i++) o.Add(src[i]);
             for (int i = 0; i < 4; i++) o.Add(src[platOff + i]);
             o.Add(1);
             AddI32LE(o, tc);
@@ -379,11 +381,9 @@ namespace IceInEx
             MetaInfo330 mi = BuildNewMeta(src, srcStart, doff);
             if (mi == null || mi.EntryOffs.Length != objs.Count) return false;
 
-            // [R330] 头部 48 字节 + 重建后的 metadata（class 48 TypeTree 已换成 2022.3 官方树）
+            // [R330c] 头部 48 字节 + 重建后的 metadata（class 48 TypeTree 已换成 2022.3 官方树，
+            // 版本串由 mi.Meta 原样带出，不单独硬编码升代）
             Buffer.BlockCopy(src, srcStart, dst, dstStart, 48);
-            byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
-            Buffer.BlockCopy(vb, 0, dst, dstStart + 48, vb.Length);
-            dst[dstStart + 48 + vb.Length] = 0;
             UnityFSTextureConverter.WriteI32BE(dst, dstStart + 20, mi.Meta.Length);
             UnityFSTextureConverter.WriteI64BE(dst, dstStart + 24, mi.NewDoff + newDataSize);
             UnityFSTextureConverter.WriteI64BE(dst, dstStart + 32, mi.NewDoff);
