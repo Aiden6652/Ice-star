@@ -1,4 +1,4 @@
-// [R329] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
+// [R330] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
 //
 // R315/R318/R321 真机：平台标记与 BC3 纹理已修，但 24 个模组自定义 shader
 // 只有 D3D11 DXBC blob（platform=4），iOS 报 "Desired shader compiler platform 14
@@ -113,6 +113,7 @@ namespace IceInEx
             byte[] biOld = new byte[ubs];
             Buffer.BlockCopy(bi, 0, biOld, 0, ubs);
             if (dataStart <= 0 || dataStart >= bundle.Length) return null;
+            MetaCache330.Clear();
             var fixes = new List<ShaderObj322>();
             foreach (FsDir dir in dirs)
             {
@@ -185,7 +186,7 @@ namespace IceInEx
                     Buffer.BlockCopy(bundle, srcStart, outBuf, dstStart, (int)dirs[i].size);
                 }
             }
-            Log("[R322] Windows→iOS Metal shader 转换完成：shader=" + fixes.Count +
+            Log("[R330] Windows→iOS Metal shader 转换 + 对象树升代完成：shader=" + fixes.Count +
                 "，bundle " + bundle.Length + "→" + outBuf.Length + " bytes");
             return outBuf;
         }
@@ -254,6 +255,90 @@ namespace IceInEx
             return true;
         }
 
+        // [R330] 重建 SerializedFile 元数据：把 class 48 的 TypeTree 换成官方 2022.3.44f1 树，
+        // 版本串同步升级；其余 type 的 TypeTree 与全部对象表项按原字节搬运。
+        private sealed class MetaInfo330
+        {
+            public byte[] Meta;       // 文件 +48 起的 metadata 内容（不含尾部 8 字节对齐补零）
+            public int NewDoff;
+            public int[] EntryOffs;   // 对象表项在 Meta 内的偏移（相对 +48）
+        }
+        private static readonly Dictionary<int, MetaInfo330> MetaCache330 = new Dictionary<int, MetaInfo330>();
+
+        private static MetaInfo330 BuildNewMeta(byte[] src, int srcStart, int doff)
+        {
+            MetaInfo330 cached;
+            if (MetaCache330.TryGetValue(srcStart, out cached)) return cached;
+            int p = srcStart + 48;
+            int limit = srcStart + doff;
+            int verEnd = UnityFSTextureConverter.IndexOfZero(src, p, Math.Min(limit, p + 128));
+            if (verEnd < 0) return null;
+            p = verEnd + 1;
+            if (p + 9 > limit) return null;
+            int platOff = p; p += 4;
+            bool enableTT = src[p++] != 0;
+            int tc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
+            if (tc < 0 || tc > 512 || !enableTT) return null;
+
+            var o = new List<byte>(doff - 48 + 8192);
+            byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
+            o.AddRange(vb); o.Add(0);
+            for (int i = 0; i < 4; i++) o.Add(src[platOff + i]);
+            o.Add(1);
+            AddI32LE(o, tc);
+            for (int ti = 0; ti < tc; ti++)
+            {
+                if (p + 23 > limit) return null;
+                int cid = UnityFSTextureConverter.ReadI32LE(src, p);
+                for (int i = 0; i < 23; i++) o.Add(src[p + i]);
+                p += 23;
+                if (p + 8 > limit) return null;
+                int nc = UnityFSTextureConverter.ReadI32LE(src, p);
+                int ss = UnityFSTextureConverter.ReadI32LE(src, p + 4);
+                if (nc < 1 || nc > 8192 || ss < 0 || ss > 4 * 1024 * 1024) return null;
+                int blen = 8 + nc * 32 + ss;
+                if (p + blen > limit) return null;
+                if (cid == 48) o.AddRange(ShaderTypeTree2022.Blob);
+                else for (int i = 0; i < blen; i++) o.Add(src[p + i]);
+                p += blen;
+                if (p + 4 > limit) return null;
+                int dc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
+                AddI32LE(o, dc);
+                if (dc < 0 || dc > 4096 || p + dc * 4 > limit) return null;
+                for (int i = 0; i < dc * 4; i++) o.Add(src[p + i]);
+                p += dc * 4;
+            }
+            if (p + 4 > limit) return null;
+            int oc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
+            if (oc < 0 || oc > 200000) return null;
+            // objCount 紧接着 type 数据，Unity 不做对齐；目标侧保持同一相对位置
+            AddI32LE(o, oc);
+            var ents = new int[oc];
+            for (int oi = 0; oi < oc; oi++)
+            {
+                // 源：对象表项按文件相对偏移 4 字节对齐；目标：按 48+o.Count 4 字节对齐
+                p = srcStart + ((p - srcStart + 3) & ~3);
+                while (((48 + o.Count) & 3) != 0) o.Add(0);
+                if (p + 24 > limit) return null;
+                ents[oi] = o.Count;
+                for (int i = 0; i < 24; i++) o.Add(src[p + i]);
+                p += 24;
+            }
+            var mi = new MetaInfo330 {
+                Meta = o.ToArray(),
+                NewDoff = (int)Align8(48 + o.Count),
+                EntryOffs = ents
+            };
+            MetaCache330[srcStart] = mi;
+            return mi;
+        }
+
+        private static void AddI32LE(List<byte> b, int v)
+        {
+            uint x = (uint)v;
+            b.Add((byte)x); b.Add((byte)(x >> 8)); b.Add((byte)(x >> 16)); b.Add((byte)(x >> 24));
+        }
+
         private static long ComputeObjectDataSize(List<ObjInfo322> objs, Dictionary<int, ShaderObj322> fixByAbs,
                                                   int fileStart, int dataOffset)
         {
@@ -275,7 +360,9 @@ namespace IceInEx
             if (!ParseSerializedHeader(src, srcStart, srcSize, out doff, out cids, out roots, out objs)) return -1;
             var fixByAbs = new Dictionary<int, ShaderObj322>();
             foreach (ShaderObj322 f in fixes) fixByAbs[f.ObjStart] = f;
-            return doff + ComputeObjectDataSize(objs, fixByAbs, srcStart, doff);
+            MetaInfo330 mi = BuildNewMeta(src, srcStart, doff);
+            if (mi == null) return -1;
+            return mi.NewDoff + ComputeObjectDataSize(objs, fixByAbs, srcStart, doff);
         }
 
         private static bool RebuildSerializedFile(byte[] src, int srcStart, int srcSize,
@@ -286,10 +373,20 @@ namespace IceInEx
             var fixByAbs = new Dictionary<int, ShaderObj322>();
             foreach (ShaderObj322 f in fixes) fixByAbs[f.ObjStart] = f;
             long newDataSize = ComputeObjectDataSize(objs, fixByAbs, srcStart, doff);
+            MetaInfo330 mi = BuildNewMeta(src, srcStart, doff);
+            if (mi == null || mi.EntryOffs.Length != objs.Count) return false;
 
-            // 拷贝头部 + 元数据区（对象表 byteStart/size 在 dst 副本上就地重写）
-            Buffer.BlockCopy(src, srcStart, dst, dstStart, doff);
-            UnityFSTextureConverter.WriteI64BE(dst, dstStart + 24, doff + newDataSize);
+            // [R330] 头部 48 字节 + 重建后的 metadata（class 48 TypeTree 已换成 2022.3 官方树）
+            Buffer.BlockCopy(src, srcStart, dst, dstStart, 48);
+            byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
+            Buffer.BlockCopy(vb, 0, dst, dstStart + 48, vb.Length);
+            dst[dstStart + 48 + vb.Length] = 0;
+            UnityFSTextureConverter.WriteI32BE(dst, dstStart + 20, mi.Meta.Length);
+            UnityFSTextureConverter.WriteI64BE(dst, dstStart + 24, mi.NewDoff + newDataSize);
+            UnityFSTextureConverter.WriteI64BE(dst, dstStart + 32, mi.NewDoff);
+            Buffer.BlockCopy(mi.Meta, 0, dst, dstStart + 48, mi.Meta.Length);
+            // metadata 尾部补零到 8 字节对齐的 doff
+            for (int z = 48 + mi.Meta.Length; z < mi.NewDoff; z++) dst[dstStart + z] = 0;
 
             long cur = 0;
             for (int i = 0; i < objs.Count; i++)
@@ -297,19 +394,19 @@ namespace IceInEx
                 ObjInfo322 o = objs[i];
                 int absStart = o.AbsStart(srcStart, doff);
                 ShaderObj322 f;
-                // [R329] o.EntryOff 是 src 中的绝对偏移；目标对象表项必须换算到 dstStart
-                int entryDst = dstStart + (o.EntryOff - srcStart);
+                // [R330] 目标对象表项位置按新 metadata 内的偏移定位
+                int entryDst = dstStart + 48 + mi.EntryOffs[i];
                 if (fixByAbs.TryGetValue(absStart, out f))
                 {
                     UnityFSTextureConverter.WriteI64LE(dst, entryDst + 8, cur);
                     UnityFSTextureConverter.WriteI32LE(dst, entryDst + 16, f.NewData.Length);
-                    Buffer.BlockCopy(f.NewData, 0, dst, dstStart + doff + (int)cur, f.NewData.Length);
+                    Buffer.BlockCopy(f.NewData, 0, dst, dstStart + mi.NewDoff + (int)cur, f.NewData.Length);
                     cur += f.NewData.Length;
                 }
                 else
                 {
                     UnityFSTextureConverter.WriteI64LE(dst, entryDst + 8, cur);
-                    Buffer.BlockCopy(src, absStart, dst, dstStart + doff + (int)cur, o.Size);
+                    Buffer.BlockCopy(src, absStart, dst, dstStart + mi.NewDoff + (int)cur, o.Size);
                     cur += o.Size;
                 }
                 if (i + 1 < objs.Count) cur = Align8(cur);
@@ -426,6 +523,23 @@ namespace IceInEx
                 if (oldIdx < 0 || oldIdx >= blobRemap.Length) return null;
                 UnityFSTextureConverter.WriteI32LE(nd, bo, blobRemap[oldIdx]);
             }
+
+            // [R330] 把旧 2020.3 对象树按官方 2022.3 树重排，注册 m_PlayerSubPrograms
+            byte[] newRaw = Lz4Decompress(newBlob, 0, newBlob.Length, LastRawLength);
+            var cbIdx = new List<int>();
+            if (newRaw != null)
+            {
+                int ec = UnityFSTextureConverter.ReadI32LE(newRaw, 0);
+                for (int i = 0; i < ec; i++)
+                {
+                    int eo = UnityFSTextureConverter.ReadI32LE(newRaw, 4 + 12 * i);
+                    if (eo > 0 && eo + 8 <= newRaw.Length &&
+                        UnityFSTextureConverter.ReadI32LE(newRaw, eo + 4) == 2) cbIdx.Add(i);
+                }
+            }
+            byte[] upgraded = ShaderTreeUpgrade330.Remap(nd, 0, 0, nd.Length, root, cbIdx);
+            if (upgraded == null) { Log("[R330] 对象树升代失败 " + name); return null; }
+            nd = upgraded;
 
             return new ShaderObj322 {
                 FileStart = fileStart,

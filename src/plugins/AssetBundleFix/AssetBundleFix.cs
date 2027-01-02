@@ -38,7 +38,7 @@ using Il2CppInterop.Runtime.InteropTypes.Arrays;
 
 namespace IceInEx
 {
-    [BepInPlugin("com.iceinex.assetbundlefix", "IceInEx AssetBundle Platform Fix", "1.9.0")]
+    [BepInPlugin("com.iceinex.assetbundlefix", "IceInEx AssetBundle Platform Fix", "2.0.0")]
     public class AssetBundleFixPlugin : BasePlugin
     {
         internal static ManualLogSource L;

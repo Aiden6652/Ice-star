@@ -26,5 +26,6 @@ echo "引用 ${#REFS[@]} 个程序集"
 dotnet "$CSC" -nologo -target:library -langversion:latest \
   -out:"$HERE/IceInEx.AssetBundleFix.dll" "${REFS[@]}" \
   "$HERE/AssetBundleFix.cs" "$HERE/BundleCache.cs" "$HERE/UnityFSConverter.cs" \
-  "$HERE/UnityFSTextureConverter.cs" "$HERE/UnityFSShaderConverter.cs" "$HERE/ShaderMslData.cs" "$HERE"/lzma/*.cs
+  "$HERE/UnityFSTextureConverter.cs" "$HERE/UnityFSShaderConverter.cs" "$HERE/ShaderMslData.cs" \
+  "$HERE/ShaderTreeUpgrade330.cs" "$HERE"/lzma/*.cs
 echo "OK -> $HERE/IceInEx.AssetBundleFix.dll ($(wc -c < "$HERE/IceInEx.AssetBundleFix.dll") bytes)"
