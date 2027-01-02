@@ -70,8 +70,11 @@ namespace IceInEx
             if (!(bundle[0] == 'U' && bundle[1] == 'n' && bundle[2] == 'i' && bundle[3] == 't' &&
                   bundle[4] == 'y' && bundle[5] == 'F' && bundle[6] == 'S' && bundle[7] == 0)) return null;
             int p = 12;
-            p = UnityFSTextureConverter.SkipCstr(bundle, p);
-            p = UnityFSTextureConverter.SkipCstr(bundle, p);
+            p = UnityFSTextureConverter.SkipCstr(bundle, p); // "5.x.x"
+            int verStrStart = p;
+            int verStrEnd = UnityFSTextureConverter.SkipCstr(bundle, p); // Unity 版本串
+            p = verStrEnd;
+            // 上面已跳过两个 cstr；p 现指向 declaredSize（offset 30）
             if (p + 20 > bundle.Length) return null;
             long declaredSize = UnityFSTextureConverter.ReadI64BE(bundle, p); p += 8;
             int cbs = UnityFSTextureConverter.ReadI32BE(bundle, p); p += 4;
@@ -115,13 +118,14 @@ namespace IceInEx
             if (dataStart <= 0 || dataStart >= bundle.Length) return null;
             MetaCache330.Clear();
             var fixes = new List<ShaderObj322>();
+            int shaderCount = 0;
             foreach (FsDir dir in dirs)
             {
                 if (dir.name.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) ||
                     dir.name.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)) continue;
                 if (dir.offset < 0 || dir.size < 64 || dir.offset + dir.size > bundle.Length - dataStart) continue;
                 int fileStart = dataStart + (int)dir.offset;
-                ParseShaderFile(bundle, fileStart, (int)dir.size, fixes);
+                if (!ParseSerializedFile(bundle, fileStart, (int)dir.size, fixes, ref shaderCount)) return null;
             }
             if (fixes.Count == 0) return null;
 
@@ -163,6 +167,10 @@ namespace IceInEx
 
             byte[] outBuf = new byte[(int)newSizeLong];
             Buffer.BlockCopy(bundle, 0, outBuf, 0, hdrLen);
+            // [R331] UnityFS header 内 Unity 版本串与 SerializedFile 版本串同步升到 2022.3.44f1（等长原地替换）
+            byte[] hdrVer = Encoding.UTF8.GetBytes("2022.3.44f1");
+            if (verStrEnd - verStrStart == hdrVer.Length + 1)
+                Buffer.BlockCopy(hdrVer, 0, outBuf, verStrStart, hdrVer.Length);
             UnityFSTextureConverter.WriteI64BE(outBuf, hdrLen - 20, newSizeLong);
             UnityFSTextureConverter.WriteI32BE(outBuf, hdrLen - 12, biNew.Length);
             UnityFSTextureConverter.WriteI32BE(outBuf, hdrLen - 8, biNew.Length);
@@ -186,8 +194,8 @@ namespace IceInEx
                     Buffer.BlockCopy(bundle, srcStart, outBuf, dstStart, (int)dirs[i].size);
                 }
             }
-            Log("[R330] Windows→iOS Metal shader 转换 + 对象树升代完成：shader=" + fixes.Count +
-                "，bundle " + bundle.Length + "→" + outBuf.Length + " bytes");
+            Log("[R331] Windows→iOS Metal shader 转换 + 整份 SerializedFile 升代 2022.3.44f1 完成：shader=" +
+                shaderCount + "，对象=" + fixes.Count + "，bundle " + bundle.Length + "→" + outBuf.Length + " bytes");
             return outBuf;
         }
 
@@ -255,8 +263,9 @@ namespace IceInEx
             return true;
         }
 
-        // [R330/R330c] 重建 SerializedFile 元数据：把 class 48 的 TypeTree 换成官方 2022.3.44f1 树；
-        // [R330c] 版本串必须原样保留（与 UnityFS header 一致），其余 type 的 TypeTree 与全部对象表项按原字节搬运。
+        // [R331] 重建 SerializedFile 元数据：全部 class 的 TypeTree 换成官方 2022.3.44f1 树，
+        // 版本串同步升 2022.3.44f1，与重写后的对象数据、UnityFS header 完全一致；
+        // 对象表项与尾部 scriptTypes/externalRefs 按原语义搬运。
         private sealed class MetaInfo330
         {
             public byte[] Meta;       // 文件 +48 起的 metadata 内容（不含尾部 8 字节对齐补零）
@@ -281,10 +290,9 @@ namespace IceInEx
             if (tc < 0 || tc > 512 || !enableTT) return null;
 
             var o = new List<byte>(doff - 48 + 8192);
-            // [R330c] 原样保留源 SerializedFile 版本串（2020.3.22f1），与 UnityFS header 一致；
-            // 其余 9 个 class 的 TypeTree 仍含 2020.3 公共字符串偏移，升版本串会让 2022.3
-            // 走另一套版本解析分支并拒载整个 AssetBundle。
-            for (int i = srcStart + 48; i <= verEnd; i++) o.Add(src[i]);
+            // [R331] 全部 TypeTree、全部对象、版本串、UnityFS header 一致升到 2022.3.44f1
+            byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
+            o.AddRange(vb); o.Add(0);
             for (int i = 0; i < 4; i++) o.Add(src[platOff + i]);
             o.Add(1);
             AddI32LE(o, tc);
@@ -300,8 +308,9 @@ namespace IceInEx
                 if (nc < 1 || nc > 8192 || ss < 0 || ss > 4 * 1024 * 1024) return null;
                 int blen = 8 + nc * 32 + ss;
                 if (p + blen > limit) return null;
-                if (cid == 48) o.AddRange(ShaderTypeTree2022.Blob);
-                else for (int i = 0; i < blen; i++) o.Add(src[p + i]);
+                byte[] ttBlob = TypeTree2022Blobs.Get(cid);
+                if (ttBlob == null) return null;
+                o.AddRange(ttBlob);
                 p += blen;
                 if (p + 4 > limit) return null;
                 int dc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
@@ -417,19 +426,47 @@ namespace IceInEx
             return cur == newDataSize;
         }
 
-        private static void ParseShaderFile(byte[] d, int start, int size, List<ShaderObj322> fixes)
+        // [R331] 逐对象精确升代：Shader 走 Metal blob 转换 + 2022.3 对象树重排，
+        // 其余 9 个 class 走官方 2020.3→2022.3 TypeTree 逐字段搬运；任一失败则整包拒绝。
+        private static bool ParseSerializedFile(byte[] d, int start, int size, List<ShaderObj322> fixes,
+                                                ref int shaderCount)
         {
             int doff; int[] classIds; TTNode315[] roots; List<ObjInfo322> objs;
-            if (!ParseSerializedHeader(d, start, size, out doff, out classIds, out roots, out objs)) return;
+            if (!ParseSerializedHeader(d, start, size, out doff, out classIds, out roots, out objs)) return false;
             foreach (ObjInfo322 o in objs)
             {
-                if (classIds[o.TypeId] != 48) continue;
+                int cid = classIds[o.TypeId];
+                if (TypeTree2022Blobs.Get(cid) == null) return false;
                 int abs = o.AbsStart(start, doff);
-                if (o.Size < 64 || roots[o.TypeId] == null) continue;
-                ShaderObj322 f = BuildFix(roots[o.TypeId], d, abs, o.RelStart, o.Size,
-                                          start, doff, abs);
-                if (f != null) fixes.Add(f);
+                if (o.Size < 0 || roots[o.TypeId] == null) return false;
+                if (cid == 48)
+                {
+                    ShaderObj322 f = BuildFix(roots[o.TypeId], d, abs, o.RelStart, o.Size,
+                                              start, doff, abs);
+                    if (f == null) return false;
+                    fixes.Add(f);
+                    shaderCount++;
+                }
+                else
+                {
+                    byte[] nd = ShaderTreeUpgrade331.RemapObject(d, abs, o.RelStart, o.Size,
+                                                                 roots[o.TypeId],
+                                                                 TypeTree2022Blobs.Root(cid), cid, null);
+                    if (nd == null)
+                    {
+                        Log("[R331] 对象升代失败 cid=" + cid + " size=" + o.Size);
+                        return false;
+                    }
+                    fixes.Add(new ShaderObj322 {
+                        FileStart = start,
+                        OldFileSize = (int)UnityFSTextureConverter.ReadI64BE(d, start + 24),
+                        ObjStart = abs,
+                        OldSize = o.Size,
+                        NewData = nd
+                    });
+                }
             }
+            return true;
         }
 
         private static ShaderObj322 BuildFix(TTNode315 root, byte[] d, int baseOff, int alignBase,

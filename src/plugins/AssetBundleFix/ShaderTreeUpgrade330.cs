@@ -229,7 +229,7 @@ namespace IceInEx
             return b.ToArray();
         }
 
-        private static int ReadOld(TTNode315 n, byte[] d, int baseOff, int alignBase, int pos,
+        internal static int ReadOld(TTNode315 n, byte[] d, int baseOff, int alignBase, int pos,
                                    string path, UpgradeCtx330 c)
         {
             string t = n.Type;
@@ -281,7 +281,7 @@ namespace IceInEx
             return pos;
         }
 
-        private static void WriteNode(TTNode315 n, string path, UpgradeCtx330 c, List<byte> b)
+        internal static void WriteNode(TTNode315 n, string path, UpgradeCtx330 c, List<byte> b)
         {
             string t = n.Type;
             if (t == "string" || t == "TypelessData")
@@ -331,7 +331,7 @@ namespace IceInEx
         }
 
         // 构造 2022.3 新增字段的精确值；旧字段按同名路径自动搬运
-        private static bool BuildOverrides(UpgradeCtx330 c, List<int> cbBlobIndices)
+        internal static bool BuildOverrides(UpgradeCtx330 c, List<int> cbBlobIndices)
         {
             // 1) stageCounts：每个 pass 的 program stage 数（m_ProgramMask 的置位数，对齐真实 iOS）
             var masks = new List<int>();
@@ -480,7 +480,7 @@ namespace IceInEx
             return c.Raw.TryGetValue(path, out v);
         }
 
-        private static byte[] Slice(byte[] d, int p, int n)
+        internal static byte[] Slice(byte[] d, int p, int n)
         {
             if (n < 0) n = 0;
             if (p < 0 || p > d.Length) return new byte[0];
@@ -490,12 +490,12 @@ namespace IceInEx
             return r;
         }
         private static void AddBytes(List<byte> b, byte[] v) { b.AddRange(v); }
-        private static void AddSized(List<byte> b, byte[] v, int sz)
+        internal static void AddSized(List<byte> b, byte[] v, int sz)
         {
             for (int i = 0; i < sz; i++) b.Add(i < v.Length ? v[i] : (byte)0);
         }
-        private static void AddZeros(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
-        private static void AddI32(List<byte> b, int v)
+        internal static void AddZeros(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+        internal static void AddI32(List<byte> b, int v)
         {
             uint x = (uint)v;
             b.Add((byte)x); b.Add((byte)(x >> 8)); b.Add((byte)(x >> 16)); b.Add((byte)(x >> 24));
@@ -508,7 +508,7 @@ namespace IceInEx
             return r;
         }
         private static byte[] U16(int v) { return new byte[] { (byte)v, (byte)(v >> 8) }; }
-        private static byte[] Str(string s)
+        internal static byte[] Str(string s)
         {
             byte[] t = Encoding.UTF8.GetBytes(s);
             byte[] r = new byte[4 + t.Length];
