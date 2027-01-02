@@ -1,4 +1,4 @@
-// [R322/R328] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
+// [R329] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
 //
 // R315/R318/R321 真机：平台标记与 BC3 纹理已修，但 24 个模组自定义 shader
 // 只有 D3D11 DXBC blob（platform=4），iOS 报 "Desired shader compiler platform 14
@@ -297,16 +297,18 @@ namespace IceInEx
                 ObjInfo322 o = objs[i];
                 int absStart = o.AbsStart(srcStart, doff);
                 ShaderObj322 f;
+                // [R329] o.EntryOff 是 src 中的绝对偏移；目标对象表项必须换算到 dstStart
+                int entryDst = dstStart + (o.EntryOff - srcStart);
                 if (fixByAbs.TryGetValue(absStart, out f))
                 {
-                    UnityFSTextureConverter.WriteI64LE(dst, o.EntryOff + 8, cur);
-                    UnityFSTextureConverter.WriteI32LE(dst, o.EntryOff + 16, f.NewData.Length);
+                    UnityFSTextureConverter.WriteI64LE(dst, entryDst + 8, cur);
+                    UnityFSTextureConverter.WriteI32LE(dst, entryDst + 16, f.NewData.Length);
                     Buffer.BlockCopy(f.NewData, 0, dst, dstStart + doff + (int)cur, f.NewData.Length);
                     cur += f.NewData.Length;
                 }
                 else
                 {
-                    UnityFSTextureConverter.WriteI64LE(dst, o.EntryOff + 8, cur);
+                    UnityFSTextureConverter.WriteI64LE(dst, entryDst + 8, cur);
                     Buffer.BlockCopy(src, absStart, dst, dstStart + doff + (int)cur, o.Size);
                     cur += o.Size;
                 }
@@ -409,11 +411,12 @@ namespace IceInEx
             // [R325] SerializedSubProgram.m_Channels 的 ShaderBindChannel.target 也是 D3D11 attribute，
             // 必须与 platform blob 内 channels 同步改为 Metal attribute 13+rank，
             // 否则 Unity 报 "Encountered vertex attr 0 (expecting minimum to be 13)" 并拒载全部 GpuProgram。
+            int targetIdx = 0;
             foreach (int co in channelTargets)
             {
                 int rank = Array.IndexOf(SemOrder, nd[co]);
-                if (rank < 0) { Log("[R325] 未知 channel target " + nd[co] + " in " + name); return null; }
-                nd[co] = (byte)(13 + rank);
+                if (rank < 0) { Log("[R329] 未知 channel target " + nd[co] + " in " + name); return null; }
+                nd[co] = (byte)(13 + targetIdx++);
             }
             // [R326] blob 内每个 GpuProgram 前插入 type=2 cbuffer 参数表，entry 索引整体后移，
             // 对象树 m_BlobIndex 必须同步重映射到新的 type=23/24 entry 索引，否则 Unity 取错条目。
@@ -707,7 +710,8 @@ namespace IceInEx
                 int s = Read32(raw, p), t = Read32(raw, p + 4); p += 8;
                 int rank = Array.IndexOf(SemOrder, t);
                 if (rank < 0) return null; // 未知语义，绝不伪造
-                chans.Add(new int[] { s, 13 + rank });
+                // [R329] 真实 iOS Metal attribute 按 channel 顺序连续编号 13,14,15...
+                chans.Add(new int[] { s, 13 + chans.Count });
             }
             int mt = winType <= 16 ? METAL_VS : (winType <= 18 ? METAL_FS : -1);
             if (mt < 0) return null;
@@ -746,12 +750,17 @@ namespace IceInEx
             if (msl == null) return null;
             var mslBufs = ParseMslBuffers(msl);
             string globalsName = mt == METAL_VS ? "VGlobals" : "FGlobals";
-            foreach (WinCbuffer326 cb in cbs)
+            // [R329] Unity 2020.3 iOS Metal 全部合并为单一 VGlobals / FGlobals cbuffer，
+            // 参数偏移取自合并后 MSL struct（与真实 iOS 内置 shader 布局一致）。
+            MslBuf326 mb;
+            if (mslBufs.TryGetValue(globalsName, out mb))
             {
-                string iosName = cb.Name == "$Globals" ? globalsName : cb.Name;
-                MslBuf326 mb;
-                if (!mslBufs.TryGetValue(iosName, out mb)) return null;
-                byte[] ce = BuildCbufferEntry326(iosName, mb.Size, cb.Params, mb.Fields);
+                var merged = new List<WinParam326>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (WinCbuffer326 cb in cbs)
+                    foreach (WinParam326 par in cb.Params)
+                        if (mb.Fields.ContainsKey(par.Name) && seen.Add(par.Name)) merged.Add(par);
+                byte[] ce = BuildCbufferEntry326(globalsName, mb.Size, merged, mb.Fields);
                 if (ce == null) return null;
                 cbEntries.Add(ce);
             }
