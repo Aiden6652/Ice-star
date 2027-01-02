@@ -21,7 +21,7 @@ namespace IceInEx
         // [R322] R322 起转换结果含 Windows(D3D11)→iOS(Metal) 精确 shader 变体，
         // 缓存版本必须同步升级，否则设备持续命中 R315v2 的未转 shader 旧缓存，
         // iOS 报 "Desired shader compiler platform 14 is not available in shader blob"。
-        private const string TAG = "R327v1";
+        private const string TAG = "R328v1";
         private const string PREFIX = "iceinex_ab_";
         private const int SAMPLE = 4096;
         private const long MAX_CACHE_BYTES = 1024L * 1024 * 1024;

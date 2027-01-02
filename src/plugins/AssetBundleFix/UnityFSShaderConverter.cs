@@ -1,4 +1,4 @@
-// [R322] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
+// [R322/R328] 加载期 Windows(D3D11) Shader → iOS(Metal) 精确变体转换（纯托管、零 Unity 依赖）
 //
 // R315/R318/R321 真机：平台标记与 BC3 纹理已修，但 24 个模组自定义 shader
 // 只有 D3D11 DXBC blob（platform=4），iOS 报 "Desired shader compiler platform 14
@@ -337,10 +337,8 @@ namespace IceInEx
             var gpuTypes = new List<int>();
             var passPlatforms = new List<int>();
             var channelTargets = new List<int>();
-            var channelSources = new List<int>();
-            var sourceMapOffs = new List<int>();
             var blobIndexOffs = new List<int>();
-            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms, channelTargets, channelSources, sourceMapOffs, blobIndexOffs);
+            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
             if (calc != expectSize) { Log("[R322-DIAG] walk mismatch calc=" + calc + " expect=" + expectSize); return null; }
 
             // 以下路径记录的都是对应 vector 的 count 字段偏移；数据从 count+4 开始
@@ -377,23 +375,9 @@ namespace IceInEx
 
             int[] blobRemap;
             byte[] newBlob;
-            bool diagReal = name == "Sprites/White";
-            if (diagReal)
-            {
-                // [R327-DIAG] 仅用于对照定位：单个 shader 使用游戏本体已验证可加载的真实 iOS Metal blob
-                newBlob = RealIosDiagBlob.Data;
-                LastRawLength = RealIosDiagBlob.RawLength;
-                blobRemap = new int[blobIndexOffs.Count];
-                for (int i = 0; i < blobRemap.Length; i++)
-                    blobRemap[i] = 0;
-                Log("[R327-DIAG] " + name + " 使用真实 iOS 对照 blob " + newBlob.Length + " bytes");
-            }
-            else
-            {
-                try { newBlob = ConvertPlatformBlob(raw, name, out blobRemap); }
-                catch (Exception e) { Log("[R322] " + name + " 转换失败: " + e.Message); return null; }
-                if (newBlob == null || blobRemap == null) { Log("[R322-DIAG] blob convert null " + name); return null; }
-            }
+            try { newBlob = ConvertPlatformBlob(raw, name, out blobRemap); }
+            catch (Exception e) { Log("[R322] " + name + " 转换失败: " + e.Message); return null; }
+            if (newBlob == null || blobRemap == null) { Log("[R322-DIAG] blob convert null " + name); return null; }
             if (blobIndexOffs.Count == 0 || blobIndexOffs.Count != blobRemap.Length)
             { Log("[R326-DIAG] blobIndex 数量不符 " + name + " tree=" + blobIndexOffs.Count + " blob=" + blobRemap.Length); return null; }
             // TypeTree 在 compressedBlob 之后按对象起点对齐（alignBase），
@@ -422,42 +406,22 @@ namespace IceInEx
             }
             foreach (int po in passPlatforms)
                 if (nd[po] == 4) nd[po] = PLATFORM_IOS;
-            if (diagReal)
+            // [R325] SerializedSubProgram.m_Channels 的 ShaderBindChannel.target 也是 D3D11 attribute，
+            // 必须与 platform blob 内 channels 同步改为 Metal attribute 13+rank，
+            // 否则 Unity 报 "Encountered vertex attr 0 (expecting minimum to be 13)" 并拒载全部 GpuProgram。
+            foreach (int co in channelTargets)
             {
-                // 与真实 iOS blob 条目 3(VS) / 7(FS) 及真实 channels [(0,13),(1,14),(4,15)] 对齐
-                int[] srcs = { 0, 1, 4 };
-                int[] tgts = { 13, 14, 15 };
-                if (channelTargets.Count != channelSources.Count || channelTargets.Count % 3 != 0) return null;
-                for (int i = 0; i < channelTargets.Count; i++)
-                {
-                    int k = i % 3;
-                    nd[channelSources[i]] = (byte)srcs[k];
-                    nd[channelTargets[i]] = (byte)tgts[k];
-                }
-                for (int i = 0; i < sourceMapOffs.Count && i < gpuTypes.Count; i++)
-                    UnityFSTextureConverter.WriteI32LE(nd, sourceMapOffs[i], nd[gpuTypes[i]] == METAL_VS ? 19 : 0);
-                for (int i = 0; i < blobIndexOffs.Count && i < gpuTypes.Count; i++)
-                    UnityFSTextureConverter.WriteI32LE(nd, blobIndexOffs[i], nd[gpuTypes[i]] == METAL_VS ? 3 : 7);
+                int rank = Array.IndexOf(SemOrder, nd[co]);
+                if (rank < 0) { Log("[R325] 未知 channel target " + nd[co] + " in " + name); return null; }
+                nd[co] = (byte)(13 + rank);
             }
-            else
+            // [R326] blob 内每个 GpuProgram 前插入 type=2 cbuffer 参数表，entry 索引整体后移，
+            // 对象树 m_BlobIndex 必须同步重映射到新的 type=23/24 entry 索引，否则 Unity 取错条目。
+            foreach (int bo in blobIndexOffs)
             {
-                // [R325] SerializedSubProgram.m_Channels 的 ShaderBindChannel.target 也是 D3D11 attribute，
-                // 必须与 platform blob 内 channels 同步改为 Metal attribute 13+rank，
-                // 否则 Unity 报 "Encountered vertex attr 0 (expecting minimum to be 13)" 并拒载全部 GpuProgram。
-                foreach (int co in channelTargets)
-                {
-                    int rank = Array.IndexOf(SemOrder, nd[co]);
-                    if (rank < 0) { Log("[R325] 未知 channel target " + nd[co] + " in " + name); return null; }
-                    nd[co] = (byte)(13 + rank);
-                }
-                // [R326] blob 内每个 GpuProgram 前插入 type=2 cbuffer 参数表，entry 索引整体后移，
-                // 对象树 m_BlobIndex 必须同步重映射到新的 type=23/24 entry 索引，否则 Unity 取错条目。
-                foreach (int bo in blobIndexOffs)
-                {
-                    int oldIdx = UnityFSTextureConverter.ReadI32LE(nd, bo);
-                    if (oldIdx < 0 || oldIdx >= blobRemap.Length) return null;
-                    UnityFSTextureConverter.WriteI32LE(nd, bo, blobRemap[oldIdx]);
-                }
+                int oldIdx = UnityFSTextureConverter.ReadI32LE(nd, bo);
+                if (oldIdx < 0 || oldIdx >= blobRemap.Length) return null;
+                UnityFSTextureConverter.WriteI32LE(nd, bo, blobRemap[oldIdx]);
             }
 
             return new ShaderObj322 {
@@ -476,8 +440,7 @@ namespace IceInEx
 
         private static int WalkShaderTree(TTNode315 n, byte[] d, int baseOff, int alignBase, int pos, string path,
                                           Dictionary<string, int> fields, List<int> gpuTypes, List<int> passPlatforms,
-                                          List<int> channelTargets, List<int> channelSources, List<int> sourceMapOffs,
-                                          List<int> blobIndexOffs)
+                                          List<int> channelTargets, List<int> blobIndexOffs)
         {
             int start = pos;
             string t = n.Type;
@@ -499,7 +462,7 @@ namespace IceInEx
                 if (es > 0 && elem.Type != "ShaderBindChannel") pos += count * es;
                 else for (int i = 0; i < count; i++)
                     {
-                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms, channelTargets, channelSources, sourceMapOffs, blobIndexOffs);
+                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
                         if (pos < 0) return -1;
                     }
             }
@@ -507,7 +470,7 @@ namespace IceInEx
             {
                 foreach (TTNode315 c in n.Children)
                 {
-                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms, channelTargets, channelSources, sourceMapOffs, blobIndexOffs);
+                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
                     if (pos < 0) return -1;
                 }
             }
@@ -515,8 +478,6 @@ namespace IceInEx
 
             if (pos < 0) return -1;
             if (path.EndsWith("/m_Channels/m_Channels/Array/[]/target")) channelTargets.Add(start);
-            if (path.EndsWith("/m_Channels/m_Channels/Array/[]/source")) channelSources.Add(start);
-            if (path.EndsWith("/m_Channels/m_SourceMap")) sourceMapOffs.Add(start);
             if (path.EndsWith("/m_BlobIndex")) blobIndexOffs.Add(start);
             if (path.EndsWith("/m_GpuProgramType")) gpuTypes.Add(start);
             if (path.EndsWith("/m_Platforms/Array"))
@@ -640,27 +601,31 @@ namespace IceInEx
         private static byte[] BuildCbufferEntry326(string name, int size, List<WinParam326> pars,
                                                    Dictionary<string, int> mslFields)
         {
-            byte[] nb = Encoding.UTF8.GetBytes(name);
-            int len = 24 + 4 + Align4(nb.Length) + 8 + 8;
+            // HLSLcc 会剔除 DXBC 中声明但 MSL 未实际引用的 uniform；
+            // 只保留 MSL struct 中真实存在的参数，保证 cbuffer 参数表与 MSL 精确一致。
+            var usedPars = new List<WinParam326>(pars.Count);
             var offs = new List<int>(pars.Count);
             foreach (WinParam326 par in pars)
             {
                 int mo;
-                if (!mslFields.TryGetValue(par.Name, out mo)) return null;
-                byte[] pb = Encoding.UTF8.GetBytes(par.Name);
+                if (!mslFields.TryGetValue(par.Name, out mo)) continue;
+                usedPars.Add(par);
                 offs.Add(mo);
-                len += 4 + Align4(pb.Length) + 24;
             }
+            byte[] nb = Encoding.UTF8.GetBytes(name);
+            int len = 24 + 4 + Align4(nb.Length) + 8 + 8;
+            foreach (WinParam326 par in usedPars)
+                len += 4 + Align4(Encoding.UTF8.GetBytes(par.Name).Length) + 24;
             byte[] e = new byte[len];
             Write32(e, 0, VERSION_IOS);
             Write32(e, 4, 2);
             int q = 24;
             q = WriteCstr(e, q, name);
             Write32(e, q, size); q += 4;
-            Write32(e, q, pars.Count); q += 4;
-            for (int i = 0; i < pars.Count; i++)
+            Write32(e, q, usedPars.Count); q += 4;
+            for (int i = 0; i < usedPars.Count; i++)
             {
-                WinParam326 par = pars[i];
+                WinParam326 par = usedPars[i];
                 q = WriteCstr(e, q, par.Name);
                 Write32(e, q, par.Type); q += 4;
                 Write32(e, q, par.Rows); q += 4;
@@ -800,7 +765,8 @@ namespace IceInEx
             int q = 0;
             Write32(o, q, VERSION_IOS); q += 4;
             Write32(o, q, mt); q += 4;
-            foreach (int s in stats) { Write32(o, q, s); q += 4; }
+            // 真实 iOS 202012090 GpuProgram 的 stats[4] 恒为 0（不从 Windows 201806140 继承）
+            for (int i = 0; i < 4; i++) { Write32(o, q, 0); q += 4; }
             Write32(o, q, 0); q += 4; // nKeywords
             Write32(o, q, codeTotal); q += 4;
             Buffer.BlockCopy(CodeHead, 0, o, q, CodeHead.Length); q += CodeHead.Length;
