@@ -38,6 +38,7 @@ namespace IceInEx
         public int DLenOff;        // decompressedLengths/Array/[]/Array 的 count 字段偏移
         public List<int> GpuTypeOffs = new List<int>();
         public List<int> PassPlatformOffs = new List<int>();
+        public List<int> BlobIndexOffs = new List<int>();
         public byte[] NewData;
     }
 
@@ -336,7 +337,8 @@ namespace IceInEx
             var gpuTypes = new List<int>();
             var passPlatforms = new List<int>();
             var channelTargets = new List<int>();
-            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms, channelTargets);
+            var blobIndexOffs = new List<int>();
+            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
             if (calc != expectSize) { Log("[R322-DIAG] walk mismatch calc=" + calc + " expect=" + expectSize); return null; }
 
             // 以下路径记录的都是对应 vector 的 count 字段偏移；数据从 count+4 开始
@@ -371,10 +373,13 @@ namespace IceInEx
             byte[] raw = Lz4Decompress(d, baseOff + blobData, clen, dlen);
             if (raw == null) { Log("[R322-DIAG] lz4 fail " + name); return null; }
 
+            int[] blobRemap;
             byte[] newBlob;
-            try { newBlob = ConvertPlatformBlob(raw, name); }
+            try { newBlob = ConvertPlatformBlob(raw, name, out blobRemap); }
             catch (Exception e) { Log("[R322] " + name + " 转换失败: " + e.Message); return null; }
-            if (newBlob == null) { Log("[R322-DIAG] blob convert null " + name); return null; }
+            if (newBlob == null || blobRemap == null) { Log("[R322-DIAG] blob convert null " + name); return null; }
+            if (blobIndexOffs.Count == 0 || blobIndexOffs.Count != blobRemap.Length)
+            { Log("[R326-DIAG] blobIndex 数量不符 " + name + " tree=" + blobIndexOffs.Count + " blob=" + blobRemap.Length); return null; }
             // TypeTree 在 compressedBlob 之后按对象起点对齐（alignBase），
             // compressedBlob 的 byte 数组长度无需 4 字节补齐；尾部位置按同一对齐基准重算。
             int oldTail = UnityFSTextureConverter.AlignAbs(alignBase, blobData + blobLen);
@@ -410,6 +415,14 @@ namespace IceInEx
                 if (rank < 0) { Log("[R325] 未知 channel target " + nd[co] + " in " + name); return null; }
                 nd[co] = (byte)(13 + rank);
             }
+            // [R326] blob 内每个 GpuProgram 前插入 type=2 cbuffer 参数表，entry 索引整体后移，
+            // 对象树 m_BlobIndex 必须同步重映射到新的 type=23/24 entry 索引，否则 Unity 取错条目。
+            foreach (int bo in blobIndexOffs)
+            {
+                int oldIdx = UnityFSTextureConverter.ReadI32LE(nd, bo);
+                if (oldIdx < 0 || oldIdx >= blobRemap.Length) return null;
+                UnityFSTextureConverter.WriteI32LE(nd, bo, blobRemap[oldIdx]);
+            }
 
             return new ShaderObj322 {
                 FileStart = fileStart,
@@ -420,13 +433,14 @@ namespace IceInEx
                 BlobCountOff = blobCountOff, PlatformOff = platCountOff + 4,
                 OffsetsOff = offCountOff + 4, CLenOff = clenCountOff + 4, DLenOff = dlenCountOff + 4,
                 GpuTypeOffs = gpuTypes, PassPlatformOffs = passPlatforms,
+                BlobIndexOffs = blobIndexOffs,
                 NewData = nd
             };
         }
 
         private static int WalkShaderTree(TTNode315 n, byte[] d, int baseOff, int alignBase, int pos, string path,
                                           Dictionary<string, int> fields, List<int> gpuTypes, List<int> passPlatforms,
-                                          List<int> channelTargets)
+                                          List<int> channelTargets, List<int> blobIndexOffs)
         {
             int start = pos;
             string t = n.Type;
@@ -448,7 +462,7 @@ namespace IceInEx
                 if (es > 0 && elem.Type != "ShaderBindChannel") pos += count * es;
                 else for (int i = 0; i < count; i++)
                     {
-                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms, channelTargets);
+                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
                         if (pos < 0) return -1;
                     }
             }
@@ -456,7 +470,7 @@ namespace IceInEx
             {
                 foreach (TTNode315 c in n.Children)
                 {
-                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms, channelTargets);
+                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms, channelTargets, blobIndexOffs);
                     if (pos < 0) return -1;
                 }
             }
@@ -464,6 +478,7 @@ namespace IceInEx
 
             if (pos < 0) return -1;
             if (path.EndsWith("/m_Channels/m_Channels/Array/[]/target")) channelTargets.Add(start);
+            if (path.EndsWith("/m_BlobIndex")) blobIndexOffs.Add(start);
             if (path.EndsWith("/m_GpuProgramType")) gpuTypes.Add(start);
             if (path.EndsWith("/m_Platforms/Array"))
             {
@@ -479,35 +494,180 @@ namespace IceInEx
 
         private static int expectLimit(byte[] d, int baseOff) { return d.Length - baseOff; }
 
-        // 平台 blob: int32 count; {int32 off,len,seg}*count; subprograms...
-        internal static byte[] ConvertPlatformBlob(byte[] raw, string shaderName)
+        // [R326] iOS Metal 参数表（type=2）与 MSL struct 字段布局
+        private sealed class MslBuf326
         {
+            public int Size;
+            public Dictionary<string, int> Fields = new Dictionary<string, int>(StringComparer.Ordinal);
+        }
+
+        private sealed class WinParam326
+        {
+            public string Name;
+            public int Type, Rows, Cols, Matrix, Array, Offset;
+        }
+
+        private sealed class WinCbuffer326
+        {
+            public string Name;
+            public int Size;
+            public List<WinParam326> Params = new List<WinParam326>();
+        }
+
+        private static int Align4(int v) { return (v + 3) & ~3; }
+
+        private static string ReadCstr(byte[] d, int p)
+        {
+            int n = Read32(d, p); p += 4;
+            if (n < 0 || n > 1 << 20 || p + n > d.Length) throw new FormatException("bad string len");
+            return Encoding.UTF8.GetString(d, p, n);
+        }
+
+        private static int WriteCstr(byte[] d, int p, string s)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(s);
+            Write32(d, p, b.Length); p += 4;
+            Buffer.BlockCopy(b, 0, d, p, b.Length);
+            return p + Align4(b.Length);
+        }
+
+        private static int MslScalarSize(string t)
+        {
+            switch (t)
+            {
+                case "float": case "half": case "int": case "uint": case "bool": return 4;
+                case "float2": case "half2": case "int2": case "uint2": return 8;
+                case "float3": case "half3": case "int3": case "uint3": return 16;
+                case "float4": case "half4": case "int4": case "uint4": return 16;
+                case "float4x4": case "half4x4": return 64;
+                default: return 16;
+            }
+        }
+
+        // 解析 HLSLcc 生成的 MSL 中 struct <Buffer>_Type 的字段偏移，
+        // 供 type=2 cbuffer 参数表精确复用（offset 与 MSL 逐字段一致，零伪造）。
+        private static Dictionary<string, MslBuf326> ParseMslBuffers(byte[] msl)
+        {
+            var res = new Dictionary<string, MslBuf326>(StringComparer.Ordinal);
+            string text = Encoding.UTF8.GetString(msl);
+            string[] lines = text.Replace("\r", "").Split('\n');
+            MslBuf326 cur = null;
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (cur == null)
+                {
+                    if (!line.StartsWith("struct ") || !line.EndsWith("_Type", StringComparison.Ordinal)) continue;
+                    string nm = line.Substring(7, line.Length - 12).Trim();
+                    cur = new MslBuf326();
+                    res[nm] = cur;
+                    continue;
+                }
+                if (line.StartsWith("}")) { cur = null; continue; }
+                if (line.Length == 0 || line.StartsWith("//")) continue;
+                int semi = line.IndexOf(';');
+                if (semi >= 0) line = line.Substring(0, semi).Trim();
+                int brk = line.IndexOf("[[", StringComparison.Ordinal);
+                if (brk >= 0) line = line.Substring(0, brk).Trim();
+                string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) continue;
+                string ty = parts[0], fld = parts[1];
+                int arr = 1;
+                int lb = fld.IndexOf('[');
+                if (lb >= 0)
+                {
+                    int rb = fld.IndexOf(']', lb);
+                    if (rb > lb)
+                    {
+                        int n;
+                        if (int.TryParse(fld.Substring(lb + 1, rb - lb - 1), out n) && n > 0) arr = n;
+                        fld = fld.Substring(0, lb);
+                    }
+                }
+                int sz = MslScalarSize(ty);
+                int al = sz < 16 ? sz : 16;
+                cur.Size = (cur.Size + al - 1) / al * al;
+                if (!fld.StartsWith("_pad", StringComparison.Ordinal))
+                    cur.Fields[fld] = cur.Size;
+                cur.Size += sz * arr;
+            }
+            foreach (MslBuf326 b in res.Values) b.Size = Align4((b.Size + 15) & ~15);
+            return res;
+        }
+
+        // iOS 202012090 type=2 cbuffer 参数表：
+        // version,type=2,stats[4],string name,int32 size,int32 nParams,
+        // { string name, int32 type,rows,cols,matrix,array,offset } * nParams, int32[2] tail
+        private static byte[] BuildCbufferEntry326(string name, int size, List<WinParam326> pars,
+                                                   Dictionary<string, int> mslFields)
+        {
+            byte[] nb = Encoding.UTF8.GetBytes(name);
+            int len = 24 + 4 + Align4(nb.Length) + 8 + 8;
+            var offs = new List<int>(pars.Count);
+            foreach (WinParam326 par in pars)
+            {
+                int mo;
+                if (!mslFields.TryGetValue(par.Name, out mo)) return null;
+                byte[] pb = Encoding.UTF8.GetBytes(par.Name);
+                offs.Add(mo);
+                len += 4 + Align4(pb.Length) + 24;
+            }
+            byte[] e = new byte[len];
+            Write32(e, 0, VERSION_IOS);
+            Write32(e, 4, 2);
+            int q = 24;
+            q = WriteCstr(e, q, name);
+            Write32(e, q, size); q += 4;
+            Write32(e, q, pars.Count); q += 4;
+            for (int i = 0; i < pars.Count; i++)
+            {
+                WinParam326 par = pars[i];
+                q = WriteCstr(e, q, par.Name);
+                Write32(e, q, par.Type); q += 4;
+                Write32(e, q, par.Rows); q += 4;
+                Write32(e, q, par.Cols); q += 4;
+                Write32(e, q, par.Matrix); q += 4;
+                Write32(e, q, par.Array); q += 4;
+                Write32(e, q, offs[i]); q += 4;
+            }
+            return q + 8 == len ? e : null;
+        }
+
+        // 平台 blob: int32 count; {int32 off,len,seg}*count; type=2 cbuffer 表 + type=23/24 程序...
+        internal static byte[] ConvertPlatformBlob(byte[] raw, string shaderName, out int[] remap)
+        {
+            remap = null;
             int cnt = Read32(raw, 0);
             if (cnt <= 0 || cnt > 1024 || 4 + cnt * 12 > raw.Length) return null;
             var entries = new int[cnt * 3];
             for (int i = 0; i < cnt * 3; i++) entries[i] = Read32(raw, 4 + i * 4);
-            var outSubs = new List<byte[]>(cnt);
+            var outEntries = new List<byte[]>(cnt * 3);
+            remap = new int[cnt];
             for (int i = 0; i < cnt; i++)
             {
                 int off = entries[i * 3], len = entries[i * 3 + 1];
                 if (off < 0 || len < 32 || off + len > raw.Length) return null;
-                byte[] sub = ConvertSubprogram(raw, off, len, shaderName, i);
+                var cbEntries = new List<byte[]>();
+                byte[] sub = ConvertSubprogram(raw, off, len, shaderName, i, cbEntries);
                 if (sub == null) return null;
-                outSubs.Add(sub);
+                foreach (byte[] cb in cbEntries) outEntries.Add(cb);
+                remap[i] = outEntries.Count;
+                outEntries.Add(sub);
             }
-            int head = 4 + 12 * cnt;
+            int n = outEntries.Count;
+            int head = 4 + 12 * n;
             int total = head;
-            foreach (byte[] s in outSubs) total += s.Length;
+            foreach (byte[] s in outEntries) total += s.Length;
             byte[] blob = new byte[total];
-            Write32(blob, 0, cnt);
+            Write32(blob, 0, n);
             int pos = head;
-            for (int i = 0; i < cnt; i++)
+            for (int i = 0; i < n; i++)
             {
                 Write32(blob, 4 + i * 12, pos);
-                Write32(blob, 4 + i * 12 + 4, outSubs[i].Length);
+                Write32(blob, 4 + i * 12 + 4, outEntries[i].Length);
                 Write32(blob, 4 + i * 12 + 8, 0);
-                Buffer.BlockCopy(outSubs[i], 0, blob, pos, outSubs[i].Length);
-                pos += outSubs[i].Length;
+                Buffer.BlockCopy(outEntries[i], 0, blob, pos, outEntries[i].Length);
+                pos += outEntries[i].Length;
             }
             LastRawLength = blob.Length;
             return Lz4Compress(blob);
@@ -517,7 +677,8 @@ namespace IceInEx
 
         // Windows ShaderSubProgram (201806140): version,type,stats[4],nKeywords,keywords[],
         // nLocalKeywords,localKeywords[], codeLen,code[], sourceMap,channels[], cbuffers[], bindings[]
-        private static byte[] ConvertSubprogram(byte[] raw, int off, int len, string shaderName, int subIndex)
+        private static byte[] ConvertSubprogram(byte[] raw, int off, int len, string shaderName, int subIndex,
+                                                List<byte[]> cbEntries)
         {
             int p = off, end = off + len;
             int version = Read32(raw, p); p += 4;
@@ -544,8 +705,52 @@ namespace IceInEx
                 if (rank < 0) return null; // 未知语义，绝不伪造
                 chans.Add(new int[] { s, 13 + rank });
             }
+            int mt = winType <= 16 ? METAL_VS : (winType <= 18 ? METAL_FS : -1);
+            if (mt < 0) return null;
+
+            // 解析 Windows cbuffer 表（首个空 cbuffer 是无名占位组，跳过）
+            var cbs = new List<WinCbuffer326>();
+            int ncb = Read32(raw, p); p += 4;
+            for (int i = 0; i < ncb; i++)
+            {
+                string cbName = ReadCstr(raw, p); p = SkipString(raw, p);
+                int cbSize = Read32(raw, p); p += 4;
+                int npar = Read32(raw, p); p += 4;
+                var parList = new List<WinParam326>(npar);
+                for (int j = 0; j < npar; j++)
+                {
+                    var par = new WinParam326();
+                    par.Name = ReadCstr(raw, p); p = SkipString(raw, p);
+                    par.Type = Read32(raw, p); par.Rows = Read32(raw, p + 4);
+                    par.Cols = Read32(raw, p + 8); par.Matrix = Read32(raw, p + 12);
+                    par.Array = Read32(raw, p + 16); par.Offset = Read32(raw, p + 20); p += 24;
+                    parList.Add(par);
+                }
+                p += 4; // structParamCount
+                if (cbName.Length > 0) cbs.Add(new WinCbuffer326 { Name = cbName, Size = cbSize, Params = parList });
+            }
+            int nbind = Read32(raw, p); p += 4;
+            for (int i = 0; i < nbind; i++)
+            {
+                p = SkipString(raw, p);
+                int kind = Read32(raw, p);
+                p += 12 + (kind == 0 ? 4 : 0);
+            }
+            if (p > end) return null;
+
             byte[] msl = ShaderMslData.Get(shaderName, subIndex);
             if (msl == null) return null;
+            var mslBufs = ParseMslBuffers(msl);
+            string globalsName = mt == METAL_VS ? "VGlobals" : "FGlobals";
+            foreach (WinCbuffer326 cb in cbs)
+            {
+                string iosName = cb.Name == "$Globals" ? globalsName : cb.Name;
+                MslBuf326 mb;
+                if (!mslBufs.TryGetValue(iosName, out mb)) return null;
+                byte[] ce = BuildCbufferEntry326(iosName, mb.Size, cb.Params, mb.Fields);
+                if (ce == null) return null;
+                cbEntries.Add(ce);
+            }
 
             int mslLen = msl.Length;
             if (mslLen == 0 || msl[mslLen - 1] != 0) mslLen++;
@@ -554,8 +759,6 @@ namespace IceInEx
             int outLen = 4 + 4 + 16 + 4 + 4 + ((codeTotal + 3) & ~3) + 4 + 4 + chans.Count * 8;
             byte[] o = new byte[outLen];
             int q = 0;
-            int mt = winType <= 16 ? METAL_VS : (winType <= 18 ? METAL_FS : -1);
-            if (mt < 0) return null;
             Write32(o, q, VERSION_IOS); q += 4;
             Write32(o, q, mt); q += 4;
             foreach (int s in stats) { Write32(o, q, s); q += 4; }
