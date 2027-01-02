@@ -324,6 +324,9 @@ namespace IceInEx
                 for (int i = 0; i < 24; i++) o.Add(src[p + i]);
                 p += 24;
             }
+            // [R330b] 对象表之后还有 scriptTypes / externalRefs（含 Resources/unity_builtin_extra），
+            // 必须原样保留到 doff，否则 Unity 2022.3 拒载整个 AssetBundle。
+            while (p < srcStart + doff) { o.Add(src[p]); p++; }
             var mi = new MetaInfo330 {
                 Meta = o.ToArray(),
                 NewDoff = (int)Align8(48 + o.Count),
