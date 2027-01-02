@@ -194,7 +194,7 @@ namespace IceInEx
                     Buffer.BlockCopy(bundle, srcStart, outBuf, dstStart, (int)dirs[i].size);
                 }
             }
-            Log("[R331] Windows→iOS Metal shader 转换 + 整份 SerializedFile 升代 2022.3.44f1 完成：shader=" +
+            Log("[R332] Windows→iOS Metal shader 转换 + 2022.3.44f1 无内嵌 TypeTree 升代完成：shader=" +
                 shaderCount + "，对象=" + fixes.Count + "，bundle " + bundle.Length + "→" + outBuf.Length + " bytes");
             return outBuf;
         }
@@ -263,8 +263,9 @@ namespace IceInEx
             return true;
         }
 
-        // [R331] 重建 SerializedFile 元数据：全部 class 的 TypeTree 换成官方 2022.3.44f1 树，
-        // 版本串同步升 2022.3.44f1，与重写后的对象数据、UnityFS header 完全一致；
+        // [R332] 重建 SerializedFile 元数据：m_EnableTypeTree=0，去掉所有内嵌 TypeTree blob，
+        // 与真机 Unity 2022.3.44f1 原生 SerializedFile 格式完全一致（引擎直接用内置 2022.3 树
+        // 解析已按同一套树精确重写的 1152 个对象）；版本串、UnityFS header 同步升 2022.3.44f1；
         // 对象表项与尾部 scriptTypes/externalRefs 按原语义搬运。
         private sealed class MetaInfo330
         {
@@ -289,12 +290,14 @@ namespace IceInEx
             int tc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
             if (tc < 0 || tc > 512 || !enableTT) return null;
 
-            var o = new List<byte>(doff - 48 + 8192);
-            // [R331] 全部 TypeTree、全部对象、版本串、UnityFS header 一致升到 2022.3.44f1
+            var o = new List<byte>(4096);
+            // [R332] 版本串、UnityFS header、对象数据一致升 2022.3.44f1；
+            // m_EnableTypeTree=0：不写内嵌 TypeTree blob 与 typeDependencies，
+            // 与真机 2022.3.44f1 内置 SerializedFile（resources.assets 等）格式一致。
             byte[] vb = Encoding.UTF8.GetBytes("2022.3.44f1");
             o.AddRange(vb); o.Add(0);
             for (int i = 0; i < 4; i++) o.Add(src[platOff + i]);
-            o.Add(1);
+            o.Add(0);
             AddI32LE(o, tc);
             for (int ti = 0; ti < tc; ti++)
             {
@@ -308,15 +311,10 @@ namespace IceInEx
                 if (nc < 1 || nc > 8192 || ss < 0 || ss > 4 * 1024 * 1024) return null;
                 int blen = 8 + nc * 32 + ss;
                 if (p + blen > limit) return null;
-                byte[] ttBlob = TypeTree2022Blobs.Get(cid);
-                if (ttBlob == null) return null;
-                o.AddRange(ttBlob);
                 p += blen;
                 if (p + 4 > limit) return null;
                 int dc = UnityFSTextureConverter.ReadI32LE(src, p); p += 4;
-                AddI32LE(o, dc);
                 if (dc < 0 || dc > 4096 || p + dc * 4 > limit) return null;
-                for (int i = 0; i < dc * 4; i++) o.Add(src[p + i]);
                 p += dc * 4;
             }
             if (p + 4 > limit) return null;
