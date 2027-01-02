@@ -335,7 +335,8 @@ namespace IceInEx
             var fields = new Dictionary<string, int>(StringComparer.Ordinal);
             var gpuTypes = new List<int>();
             var passPlatforms = new List<int>();
-            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms);
+            var channelTargets = new List<int>();
+            int calc = WalkShaderTree(root, d, baseOff, alignBase, 0, "", fields, gpuTypes, passPlatforms, channelTargets);
             if (calc != expectSize) { Log("[R322-DIAG] walk mismatch calc=" + calc + " expect=" + expectSize); return null; }
 
             // 以下路径记录的都是对应 vector 的 count 字段偏移；数据从 count+4 开始
@@ -391,14 +392,24 @@ namespace IceInEx
             UnityFSTextureConverter.WriteI32LE(nd, offCountOff + 4, 0);
             UnityFSTextureConverter.WriteI32LE(nd, clenCountOff + 4, newBlob.Length);
             UnityFSTextureConverter.WriteI32LE(nd, dlenCountOff + 4, LastRawLength);
+            // m_GpuProgramType 是 SInt8（1 字节），必须单字节改写，不能按 int32 写
             foreach (int go in gpuTypes)
             {
-                int gt = UnityFSTextureConverter.ReadI32LE(nd, go);
+                int gt = nd[go];
                 int mt = gt <= 16 ? METAL_VS : (gt <= 18 ? METAL_FS : gt);
-                UnityFSTextureConverter.WriteI32LE(nd, go, mt);
+                if (mt != gt) nd[go] = (byte)mt;
             }
             foreach (int po in passPlatforms)
                 if (nd[po] == 4) nd[po] = PLATFORM_IOS;
+            // [R325] SerializedSubProgram.m_Channels 的 ShaderBindChannel.target 也是 D3D11 attribute，
+            // 必须与 platform blob 内 channels 同步改为 Metal attribute 13+rank，
+            // 否则 Unity 报 "Encountered vertex attr 0 (expecting minimum to be 13)" 并拒载全部 GpuProgram。
+            foreach (int co in channelTargets)
+            {
+                int rank = Array.IndexOf(SemOrder, nd[co]);
+                if (rank < 0) { Log("[R325] 未知 channel target " + nd[co] + " in " + name); return null; }
+                nd[co] = (byte)(13 + rank);
+            }
 
             return new ShaderObj322 {
                 FileStart = fileStart,
@@ -414,7 +425,8 @@ namespace IceInEx
         }
 
         private static int WalkShaderTree(TTNode315 n, byte[] d, int baseOff, int alignBase, int pos, string path,
-                                          Dictionary<string, int> fields, List<int> gpuTypes, List<int> passPlatforms)
+                                          Dictionary<string, int> fields, List<int> gpuTypes, List<int> passPlatforms,
+                                          List<int> channelTargets)
         {
             int start = pos;
             string t = n.Type;
@@ -432,10 +444,11 @@ namespace IceInEx
                 if (count < 0 || count > 100000) return -1;
                 TTNode315 elem = n.Children[1];
                 int es = UnityFSTextureConverter.FixedSize(elem);
-                if (es > 0) pos += count * es;
+                // ShaderBindChannel 是定长 2 字节结构，但内部含 target 字段，必须逐元素递归
+                if (es > 0 && elem.Type != "ShaderBindChannel") pos += count * es;
                 else for (int i = 0; i < count; i++)
                     {
-                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms);
+                        pos = WalkShaderTree(elem, d, baseOff, alignBase, pos, path + "/[]", fields, gpuTypes, passPlatforms, channelTargets);
                         if (pos < 0) return -1;
                     }
             }
@@ -443,13 +456,14 @@ namespace IceInEx
             {
                 foreach (TTNode315 c in n.Children)
                 {
-                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms);
+                    pos = WalkShaderTree(c, d, baseOff, alignBase, pos, path + "/" + c.Name, fields, gpuTypes, passPlatforms, channelTargets);
                     if (pos < 0) return -1;
                 }
             }
             else pos += UnityFSTextureConverter.FixedSize(n);
 
             if (pos < 0) return -1;
+            if (path.EndsWith("/m_Channels/m_Channels/Array/[]/target")) channelTargets.Add(start);
             if (path.EndsWith("/m_GpuProgramType")) gpuTypes.Add(start);
             if (path.EndsWith("/m_Platforms/Array"))
             {
